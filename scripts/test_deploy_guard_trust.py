@@ -21,8 +21,10 @@ MALLORY = {"login": "mallory", "type": "User"}
 MERGED = "2026-12-01T10:00:00Z"
 
 
-def rec(sha, state="success", creator=BLAKE, payload=None):
-    return {"sha": sha, "state": state, "created_at": "", "payload": payload or {}, "creator": creator}
+def rec(sha, state="success", creator=BLAKE, payload=None, status_by="same"):
+    """A ledger row as ledger() returns it: `status_creator` wrote the newest status, which sets `state`."""
+    return {"sha": sha, "state": state, "created_at": "", "payload": payload or {}, "creator": creator,
+            "status_creator": creator if status_by == "same" else status_by}
 
 
 def ev(event, label, actor, at):
@@ -58,8 +60,9 @@ def gather_with(deps, *, sha=B, reason="deploy", current_build=None, compare=Non
             n = int(path.split("/issues/")[1].split("/")[0])
             page = int(path.split("page=")[-1]) if "page=" in path else 1
             return list((events or {}).get(n, [])) if page == 1 else []
-        if "/commits/" in path:
-            return {"files": [{"filename": f} for f in (commits or {}).get(path.rsplit("/", 1)[1], [])]}
+        if "/commits/" in path:  # a file is a name, or a dict (a rename: filename + previous_filename)
+            fs = (commits or {}).get(path.rsplit("/", 1)[1], [])
+            return {"files": [f if isinstance(f, dict) else {"filename": f} for f in fs]}
         raise AssertionError(f"unexpected read: {path}")
 
     fakes = {"gh": lambda *a, **k: sha, "now": lambda: "t", "ledger": lambda *a, **k: deps, "gh_json": fake_gh_json,
@@ -120,6 +123,44 @@ class ForgedLedgerRow(unittest.TestCase):
         self.assertEqual(c["foreign_rows"], 0)
         self.assertTrue(decide(c)["go"])
 
+    def test_a_status_someone_else_wrote_makes_the_row_foreign(self):
+        # The row's state is its newest status. A branch workflow can post a status on Blake's own row.
+        for state, status_by in (("success", ACTIONS), ("success", AGENT), ("success", None), ("success", {})):
+            with self.subTest(status_by=status_by):
+                self.assertEqual(pick_live([rec(C, state, BLAKE, status_by=status_by), rec(A)]), A)
+        self.assertEqual(pick_live([rec(C, "success", ACTIONS, payload={"build": BUILD}, status_by=AGENT),
+                                    rec(A, creator=ACTIONS, payload={"build": BUILD})], trusted_only=True), A)
+
+    def test_marking_blakes_rows_inactive_refuses_instead_of_first_deploy(self):
+        # Every row is still Blake's, but a foreign `inactive` status on each leaves no live row.
+        c, _ = gather_with([rec(B, "inactive", BLAKE, status_by=ACTIONS), rec(A, "inactive", BLAKE, status_by=ACTIONS)])
+        self.assertEqual((c["live_sha"], c["foreign_rows"]), ("", 2))
+        d = decide(c)
+        self.assertFalse(d["go"])
+        self.assertTrue(d["message"].startswith("refused:"), d["message"])
+
+    def test_eos_rows_with_no_live_success_refuse_whoever_wrote_them(self):
+        # Backstop: on eos/Hostinger the ledger is never empty in practice; rows without a live success mean look first.
+        d = decide(gather_with([rec(B, "failure"), rec(A, "failure")])[0])
+        self.assertFalse(d["go"])
+        self.assertIn("no trusted live record", d["message"])
+
+    def test_ledger_reads_who_wrote_the_newest_status(self):
+        def fake(path):
+            if "/statuses" in path:
+                return [{"state": "success", "creator": {"login": "github-actions[bot]", "type": "Bot"}}] if "/1/" in path else []
+            return [{"id": 1, "sha": A, "created_at": "t", "payload": {}, "creator": BLAKE},
+                    {"id": 2, "sha": B, "created_at": "t", "payload": {}, "creator": BLAKE}]
+        with mock.patch.object(deploy_guard, "gh_json", fake):
+            deps = deploy_guard.ledger("o/r", "staging")
+        self.assertEqual([(d["state"], d["status_creator"]) for d in deps], [("success", ACTIONS), ("pending", None)])
+        self.assertEqual(pick_live(deps), "")
+
+    def test_a_forged_rolled_back_from_cannot_steer_the_default_rollback(self):
+        # A foreign row claiming B was rolled back from must not push bin/rollback's default target past B.
+        deps = [rec(A), rec(C, creator=ACTIONS, payload={"rolled_back_from": B}), rec(B), rec(C)]
+        self.assertEqual(pick_previous(deps), B)
+
     def test_live_cli_without_trusted_ignores_forged_rows(self):
         deps = [rec(C, creator=ACTIONS), rec(A)]
         with mock.patch.object(deploy_guard, "ledger", lambda *a: deps), contextlib.redirect_stdout(io.StringIO()) as out:
@@ -133,7 +174,7 @@ class AgentMadeGreen(unittest.TestCase):
 
     def test_protected_paths(self):
         for p in (".github/workflows/ci.yml", ".github/CODEOWNERS", ".github/actions/x/action.yml", "Makefile",
-                  "CODEOWNERS", "scripts/ci_feed_postgres.sh"):
+                  "CODEOWNERS", "docs/CODEOWNERS", "scripts/ci_feed_postgres.sh", "mk/check.mk"):
             with self.subTest(p=p):
                 self.assertTrue(touches_protected([p]))
         self.assertFalse(touches_protected(["src/app.py", "docs/github.md", "scripts/deploy.sh"]))
@@ -241,6 +282,38 @@ class AgentMadeGreen(unittest.TestCase):
         c, _ = self._range(BLAKE, commits={C: ["src/app.py"], B: ["src/other.py"]})
         self.assertIsNone(c["protected"])
         self.assertFalse(decide(c)["go"])
+
+    def test_blakes_label_from_before_the_merge_does_not_approve(self):
+        # He labelled the open PR; an agent could have pushed more commits before it merged.
+        early = {9: [ev("labeled", "deploy-approved", BLAKE, "2026-12-01T09:00:00Z")]}
+        c, _ = self._range(BLAKE, events=early)
+        self.assertFalse(c["protected"][0]["approved"])
+        self.assertFalse(decide(c)["go"])
+
+    def test_blake_removing_his_label_revokes_it(self):
+        events = {9: [ev("labeled", "deploy-approved", BLAKE, "2026-12-01T11:00:00Z"),
+                      ev("unlabeled", "deploy-approved", BLAKE, "2026-12-01T12:00:00Z")]}
+        c, _ = self._range(BLAKE, events=events)
+        self.assertFalse(c["protected"][0]["approved"])
+
+    def test_a_commit_too_large_to_list_is_unknown(self):
+        c, _ = self._range(BLAKE, commits={C: ["src/app.py"], B: [f"f{i}" for i in range(300)]})
+        self.assertIsNone(c["protected"])
+        self.assertFalse(decide(c)["go"])
+
+    def test_a_rename_out_of_a_protected_path_counts(self):
+        compare = {"status": "ahead", "total_commits": 1, "commits": [{"sha": B}],
+                   "files": [{"filename": "old-ci.yml", "previous_filename": ".github/workflows/ci.yml"}]}
+        c, _ = self._range(None, compare=compare,
+                           commits={B: [{"filename": "old-ci.yml", "previous_filename": ".github/workflows/ci.yml"}]})
+        self.assertEqual(c["protected"], [{"pr": 9, "paths": [".github/workflows/ci.yml"], "approved": False}])
+        self.assertFalse(decide(c)["go"])
+
+    def test_an_entry_without_a_clear_yes_refuses(self):
+        for approved in (None, "yes", 1):
+            with self.subTest(approved=approved):
+                self.assertFalse(decide(ctx(protected=[{"pr": 9, "paths": ["Makefile"], "approved": approved}]))["go"])
+        self.assertFalse(decide(ctx(protected=[{"pr": 9, "paths": ["Makefile"]}]))["go"])
 
     def test_direct_push_to_main_with_no_pr_refuses(self):
         c, _ = self._range(BLAKE, pulls={})

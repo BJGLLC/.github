@@ -26,10 +26,12 @@ decide() is pure and unit-tested. Rules, in order:
      green by editing ci; it cannot apply Blake's label. A range the guard can't read in full refuses. A
      skip (rule 6) is still a skip: nothing ships, so nothing needs approving yet.
 Who writes the ledger (SSSF-93 item 1): a row counts (live, previous, "once deployed") only when its creator is
-on the writer list for its pipeline: CF_WRITERS (the pipeline's github-actions[bot]) with --current-build or
+on the writer list for its pipeline, and so is whoever wrote its newest status (which sets its state: a
+branch workflow can post `inactive` or `success` on anyone's row): CF_WRITERS (the pipeline's github-actions[bot]) with --current-build or
 --trusted, else EOS_WRITERS (Blake's login, which the eos timers and the Hostinger deploy unit run as). A row
 from anyone else, bjg-agent[bot] or a branch workflow's github-actions[bot] on eos/Hostinger included, is
 ignored, and if such rows leave no counted live row in the window a deploy refuses rather than ship as a first.
+On eos/Hostinger any rows with no live success refuse too: those ledgers are never legitimately empty of one.
 The ledger is GitHub Deployments. A deploy's auto-rollback target is whatever was live. In the CF pipeline
 (--current-build) "live" is the newest record it can roll back to (a trusted success with build params),
 so a record nobody can roll back to never disarms the auto-rollback while a rollable one exists.
@@ -68,7 +70,7 @@ EOS_WRITERS = (BLAKE,)  # eos-deploy timers, bin/rollback and cd-deploy-forward@
 LABELERS = (BLAKE,)  # who may lift a freeze (`hotfix`) or approve a checks change (`deploy-approved`)
 # Paths that define what `ci` checks or how it runs (fnmatch, * crosses /). The guard and its own config live
 # in BJGLLC/.github and claude-dotfiles, outside any deployed range: those need the source-side rule (CODEOWNERS).
-PROTECTED_PATHS = (".github/*", "CODEOWNERS", "Makefile", "scripts/ci*", "scripts/make-check*")
+PROTECTED_PATHS = (".github/*", "CODEOWNERS", "docs/CODEOWNERS", "Makefile", "*.mk", "scripts/ci*", "scripts/make-check*")
 EVENT_PAGES = 10  # issue events read per PR (100 a page); more than that is unknown, so it refuses
 # setup-node version specs (20, 20.x, 20.11.1, lts/*, lts/iron, >=20, ^20, ~20.1, node, latest). Only ever fed
 # to `with: node-version`, never a run: block, so the charset just has to be inert.
@@ -138,6 +140,9 @@ def decide(c):
     if not live and c.get("foreign_rows"):
         return no(f"refused: no trusted live record for {c['env']}, but the newest ledger rows include "
                   f"{c['foreign_rows']} written by someone the guard doesn't trust; check the ledger before anything ships")
+    if not live and c.get("current_build") is None and c.get("ledger_rows"):
+        return no(f"refused: no trusted live record for {c['env']} among its {c['ledger_rows']} newest ledger rows; "
+                  "check the ledger before anything ships")
     if live == c["sha"]:
         return no(f"skip: {s7} is already live")
     if live and not c.get("newer_than_live"):
@@ -250,7 +255,8 @@ def pick_previous(deps, trusted_only=False):
     """Newest success that is not live and was never rolled away from; trusted_only: only rollable ones,
     so `bin/rollback <repo>` never picks a SHA the CF guard would refuse."""
     live = pick_live(deps, trusted_only)
-    bad = {(d.get("payload") or {}).get("rolled_back_from") for d in deps} - {None, ""}
+    writers = CF_WRITERS if trusted_only else EOS_WRITERS  # a foreign row's rolled_back_from can't steer the target
+    bad = {(d.get("payload") or {}).get("rolled_back_from") for d in deps if trusted(d, writers)} - {None, ""}
     for d in deps:
         if counted(d, trusted_only) and d["sha"] != live and d["sha"] not in bad:
             return d["sha"]
@@ -262,9 +268,13 @@ def valid_build(b):
 
 
 def trusted(d, writers=CF_WRITERS):
-    """Did someone on `writers` create this row? CF_WRITERS by default: only the gate's own workflow
-    (github-actions[bot]) writes records a rollback may rebuild from. A missing or partial creator is never trusted."""
-    return who(d.get("creator")) in writers
+    """Did someone on `writers` create this row AND write its newest status (which sets its state)? CF_WRITERS by
+    default: only the gate's own workflow (github-actions[bot]) writes records a rollback may rebuild from. A missing
+    or partial creator is never trusted; a row with no status at all (pending) needs only its creator."""
+    if who(d.get("creator")) not in writers:
+        return False
+    sc = d.get("status_creator")
+    return (sc is None and d.get("state") == "pending") or who(sc) in writers
 
 
 def rollable(d):
@@ -368,9 +378,11 @@ def ledger(repo, env, n=20, sha=""):
         if not isinstance(payload, dict):
             payload = {}
         cr = d.get("creator") or {}
+        sc = (st[0].get("creator") or {}) if st else None
         out.append({"sha": d["sha"], "state": st[0]["state"] if st else "pending",
                     "created_at": d["created_at"], "payload": payload,
-                    "creator": {"login": cr.get("login", ""), "type": cr.get("type", "")}})
+                    "creator": {"login": cr.get("login", ""), "type": cr.get("type", "")},
+                    "status_creator": {"login": sc.get("login", ""), "type": sc.get("type", "")} if st else None})
     return out
 
 
@@ -497,7 +509,7 @@ def gather(repo, sha, reason, env, force, has_alias, current_build=None, build_p
             "current_build": current_build, "target_build": target, "newer_than_live": newer, "skippable": skippable,
             "client": client, "drill_green": drill_green, "ping_configured": ping_configured,
             "ledger_success_shas": [d["sha"] for d in deps if d["state"] == "success" and trusted(d, writers)],
-            "foreign_rows": sum(1 for d in deps if not trusted(d, writers)), "protected": protected,
+            "foreign_rows": sum(1 for d in deps if not trusted(d, writers)), "ledger_rows": len(deps), "protected": protected,
             "hotfix_trusted": hotfix_trusted, "freezes": freezes, "pr": pr, "pr_labels": labels, "now": decided_at}
 
 

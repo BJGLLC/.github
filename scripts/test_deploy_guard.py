@@ -90,7 +90,8 @@ class Decide(unittest.TestCase):
 class Ledger(unittest.TestCase):
     def dep(self, sha, state, payload=None):  # eos mode: Blake's login writes these rows (SSSF-93)
         return {"sha": sha, "state": state, "created_at": "", "payload": payload or {},
-                "creator": {"login": "blakejgruber", "type": "User"}}
+                "creator": {"login": "blakejgruber", "type": "User"},
+                "status_creator": {"login": "blakejgruber", "type": "User"}}
 
     def test_pick_live_ignores_failures(self):
         self.assertEqual(pick_live([self.dep(B, "failure"), self.dep(A, "success")]), A)
@@ -125,7 +126,8 @@ class RecordedBuild(unittest.TestCase):
     BOT = {"login": "github-actions[bot]", "type": "Bot"}
 
     def dep(self, sha, state, payload=None, creator=None):
-        return {"sha": sha, "state": state, "created_at": "", "payload": payload or {}, "creator": self.BOT if creator is None else creator}
+        who = self.BOT if creator is None else creator
+        return {"sha": sha, "state": state, "created_at": "", "payload": payload or {}, "creator": who, "status_creator": who}
 
     def test_deployment_request_carries_the_build_params(self):
         r = deployment_request(A, "production", "deploy", "https://run", build=BUILD_A)
@@ -218,7 +220,7 @@ class RecordedBuild(unittest.TestCase):
     def test_ledger_reads_the_creator_and_tolerates_odd_payloads(self):
         def fake(path):
             if "/statuses" in path:
-                return [{"state": "success"}]
+                return [{"state": "success", "creator": {"login": "github-actions[bot]", "type": "Bot"}}]
             return [{"id": 1, "sha": A, "created_at": "t", "payload": "[1]", "creator": {"login": "github-actions[bot]", "type": "Bot"}},
                     {"id": 2, "sha": B, "created_at": "t", "payload": "not json", "creator": None},
                     {"id": 3, "sha": C, "created_at": "t", "payload": ["x"]},
@@ -596,7 +598,7 @@ MALLORY = {"login": "mallory", "type": "User"}
 
 
 def rec(sha, state, payload=None, creator=BOT):
-    return {"sha": sha, "state": state, "created_at": "", "payload": payload or {}, "creator": creator}
+    return {"sha": sha, "state": state, "created_at": "", "payload": payload or {}, "creator": creator, "status_creator": creator}
 
 
 def gather_with(deps, sha=B, reason="deploy", env="production", current_build=BUILD_B, files=None, drill=(), extra=()):
