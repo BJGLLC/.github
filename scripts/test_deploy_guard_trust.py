@@ -60,9 +60,12 @@ def gather_with(deps, *, sha=B, reason="deploy", current_build=None, compare=Non
             n = int(path.split("/issues/")[1].split("/")[0])
             page = int(path.split("page=")[-1]) if "page=" in path else 1
             return list((events or {}).get(n, [])) if page == 1 else []
-        if "/commits/" in path:  # a file is a name, or a dict (a rename: filename + previous_filename)
-            fs = (commits or {}).get(path.rsplit("/", 1)[1], [])
-            return {"files": [f if isinstance(f, dict) else {"filename": f} for f in fs]}
+        if "/commits/" in path:  # a file is a name, or a dict (a rename); pages like the real API
+            sha, _, q = path.rsplit("/", 1)[1].partition("?")
+            args = dict(kv.split("=") for kv in q.split("&") if kv)
+            per, page = int(args.get("per_page", 300)), int(args.get("page", 1))
+            fs = [f if isinstance(f, dict) else {"filename": f} for f in (commits or {}).get(sha, [])]
+            return {"files": fs[(page - 1) * per:page * per]}
         raise AssertionError(f"unexpected read: {path}")
 
     fakes = {"gh": lambda *a, **k: sha, "now": lambda: "t", "ledger": lambda *a, **k: deps, "gh_json": fake_gh_json,
@@ -262,10 +265,8 @@ class AgentMadeGreen(unittest.TestCase):
         self.assertFalse(any("/issues/8/" in p for p in calls))  # an unprotected PR costs no event reads
 
     def test_unreadable_range_refuses(self):
-        trunc = {"status": "ahead", "total_commits": 1, "commits": [{"sha": B}],
-                 "files": [{"filename": f"f{i}"} for i in range(299)] + [{"filename": ".github/x"}]}
         many = {"status": "ahead", "total_commits": 300, "commits": [{"sha": B}], "files": [{"filename": "Makefile"}]}
-        for name, kw in (("files truncated", {"compare": trunc}), ("commits truncated", {"compare": many}),
+        for name, kw in (("commits truncated", {"compare": many}),
                          ("compare unreadable", {"broken": ("/compare/",)}),
                          ("events unreadable", {"broken": ("/events",)}),
                          ("pulls unreadable", {"broken": (f"{B}/pulls",)})):
@@ -297,9 +298,32 @@ class AgentMadeGreen(unittest.TestCase):
         self.assertFalse(c["protected"][0]["approved"])
 
     def test_a_commit_too_large_to_list_is_unknown(self):
-        c, _ = self._range(BLAKE, commits={C: ["src/app.py"], B: [f"f{i}" for i in range(300)]})
+        c, _ = self._range(BLAKE, commits={C: ["src/app.py"], B: [f"f{i}" for i in range(3000)]})
         self.assertIsNone(c["protected"])
         self.assertFalse(decide(c)["go"])
+
+    def test_a_large_commit_is_read_page_by_page(self):
+        c, calls = self._range(None, commits={C: ["src/app.py"], B: [f"f{i}" for i in range(250)] + ["Makefile"]})
+        self.assertEqual(c["protected"], [{"pr": 9, "paths": ["Makefile"], "approved": False}])
+        self.assertEqual(len([p for p in calls if f"/commits/{B}?" in p]), 3)
+
+    def test_a_big_range_with_nothing_protected_still_ships(self):
+        # The compare lists at most 300 files. A long hold or freeze on a busy repo gets there; it must not jam.
+        big = {"status": "ahead", "total_commits": 2, "commits": [{"sha": C}, {"sha": B}],
+               "files": [{"filename": f"src/f{i}.py"} for i in range(300)]}
+        c, _ = self._range(None, compare=big, commits={C: [f"src/f{i}.py" for i in range(150)],
+                                                       B: [f"src/f{i}.py" for i in range(150, 300)]})
+        self.assertEqual(c["protected"], [])
+        self.assertTrue(decide(c)["go"], decide(c)["message"])
+
+    def test_a_big_range_is_judged_commit_by_commit(self):
+        big = {"status": "ahead", "total_commits": 2, "commits": [{"sha": C}, {"sha": B}],
+               "files": [{"filename": f"src/f{i}.py"} for i in range(300)]}
+        for actor, go in ((None, False), (BLAKE, True)):
+            with self.subTest(actor=actor):
+                c, _ = self._range(actor, compare=big)
+                self.assertEqual(c["protected"], [{"pr": 9, "paths": [".github/workflows/ci.yml"], "approved": go}])
+                self.assertIs(decide(c)["go"], go)
 
     def test_a_rename_out_of_a_protected_path_counts(self):
         compare = {"status": "ahead", "total_commits": 1, "commits": [{"sha": B}],
@@ -345,6 +369,7 @@ class BotLiftsFreeze(unittest.TestCase):
     def test_hotfix_by_anyone_else_does_not(self):
         d = decide(ctx(freezes=[42], pr_labels=["hotfix"], hotfix_trusted=False))
         self.assertFalse(d["go"])
+        self.assertTrue(d["message"].startswith("refused:"), d["message"])  # loud: someone tried to lift a freeze
         self.assertIn("#42", d["message"])
         self.assertIn("not applied by Blake", d["message"])
 

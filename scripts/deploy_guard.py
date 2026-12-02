@@ -23,8 +23,9 @@ decide() is pure and unit-tested. Rules, in order:
   8. Checks changed (SSSF-93 item 2): reason=deploy refuses a live..SHA range that changes a path that defines
      the checks (PROTECTED_PATHS: workflows, Makefile, ci setup scripts, CODEOWNERS) unless every PR that made
      such a change carries `deploy-approved`, applied by Blake's login after it merged. An agent can make ci
-     green by editing ci; it cannot apply Blake's label. A range the guard can't read in full refuses. A
-     skip (rule 6) is still a skip: nothing ships, so nothing needs approving yet.
+     green by editing ci; it cannot apply Blake's label. A compare whose 300-file list is truncated is judged
+     commit by commit; a range it still can't read (over 250 commits, a commit over 3000 files, a failed read)
+     refuses, protected paths or not. A skip (rule 6) is still a skip: nothing ships, so nothing needs approving.
 Who writes the ledger (SSSF-93 item 1): a row counts (live, previous, "once deployed") only when its creator is
 on the writer list for its pipeline, and so is whoever wrote its newest status (which sets its state: a
 branch workflow can post `inactive` or `success` on anyone's row): CF_WRITERS (the pipeline's github-actions[bot]) with --current-build or
@@ -65,13 +66,14 @@ BUILD_KEYS = ("kind", "node", "install", "build", "out_dir", "cf_project")
 TRUSTED_CREATOR = "github-actions[bot]"
 # (login, type) pairs. Type matters: a User can't register a login ending in [bot], but match both anyway.
 BLAKE = ("blakejgruber", "User")
-CF_WRITERS = ((TRUSTED_CREATOR, "Bot"),)  # the CF pipeline's own workflow (a branch workflow too: see trusted())
+CF_WRITERS = ((TRUSTED_CREATOR, "Bot"),)  # the CF pipeline's workflow; a branch workflow too (module docstring)
 EOS_WRITERS = (BLAKE,)  # eos-deploy timers, bin/rollback and cd-deploy-forward@.service all run gh as Blake
 LABELERS = (BLAKE,)  # who may lift a freeze (`hotfix`) or approve a checks change (`deploy-approved`)
 # Paths that define what `ci` checks or how it runs (fnmatch, * crosses /). The guard and its own config live
 # in BJGLLC/.github and claude-dotfiles, outside any deployed range: those need the source-side rule (CODEOWNERS).
 PROTECTED_PATHS = (".github/*", "CODEOWNERS", "docs/CODEOWNERS", "Makefile", "*.mk", "scripts/ci*", "scripts/make-check*")
 EVENT_PAGES = 10  # issue events read per PR (100 a page); more than that is unknown, so it refuses
+COMMIT_FILE_PAGES = 30  # one commit's files, 100 a page: the 3000 GitHub lists; more is unknown, so it refuses
 # setup-node version specs (20, 20.x, 20.11.1, lts/*, lts/iron, >=20, ^20, ~20.1, node, latest). Only ever fed
 # to `with: node-version`, never a run: block, so the charset just has to be inert.
 NODE_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9^~<>=*][A-Za-z0-9._*/<>=^~ -]{0,31}$")
@@ -79,23 +81,23 @@ OUT_DIR_RE = re.compile(r"^[A-Za-z0-9._/-]*$")
 FREEZE_BODY = ("{env} was rolled back from `{frm}` to `{to}` ({run}).\n\n"
                "Forward deploys are held: the deploy guard skips every SHA whose PR is not labelled `hotfix` "
                "until one deploys green. Ship the fix, or the revert that `bin/rollback {name} --revert` opens, "
-               "as a `hotfix` PR; its deploy closes this issue. Review v4 spec §8.")
+               "as a PR Blake labels `hotfix`; its deploy closes this issue. Review v4 spec §8.")
 FREEZE_BODY_NOT_ROLLED_BACK = (
     "`{frm}` failed the smoke check on {env} and was NOT rolled back: {run}. It is still live: "
     "{why}\n\n"
     "Forward deploys are held: the deploy guard skips every SHA whose PR is not labelled `hotfix` until one deploys "
-    "green. Revert with `bin/rollback {name} --revert` or ship the fix as a `hotfix` PR; its deploy closes this issue.")
+    "green. Revert with `bin/rollback {name} --revert` or ship the fix as a PR Blake labels `hotfix`; its deploy closes this issue.")
 FREEZE_BODY_UNVERIFIED = (
     "A ship of `{frm}` to {env} did not verify and no verified rollback followed ({run}), so what is live is UNKNOWN; "
     "before this run it was `{to}`. Check the live version first, then `bin/rollback {name} <sha>` to a known-good "
-    "SHA, or ship the fix as a `hotfix` PR.\n\n"
+    "SHA, or ship the fix as a PR Blake labels `hotfix`.\n\n"
     "Forward deploys are held: the deploy guard skips every SHA whose PR is not labelled `hotfix` until one deploys "
     "green; its deploy closes this issue.")
 FREEZE_BODY_MANUAL = (
     "`bin/rollback` is rolling {env} back from `{frm}` to `{to}` ({run}). It comments here if the rollback does not "
     "verify.\n\n"
     "Forward deploys are held: the deploy guard skips every SHA whose PR is not labelled `hotfix` until one deploys "
-    "green. Ship the fix, or the revert that `bin/rollback {name} --revert` opens, as a `hotfix` PR; its deploy "
+    "green. Ship the fix, or the revert that `bin/rollback {name} --revert` opens, as a PR Blake labels `hotfix`; its deploy "
     "closes this issue. Review v4 spec §8.")
 FREEZE_STATES = ("", "auto-rolled-back", "rollback-failed", "smoke-failed-no-target", "manual")
 COMPARE_FILE_CAP = 300  # the compare API lists at most 300 files; a full page may be truncated
@@ -149,13 +151,13 @@ def decide(c):
         return no(f"skip: {s7} is not newer than live {live[:7]} (CI finished out of order)")
     if c.get("freezes"):
         if HOTFIX_LABEL not in c.get("pr_labels", []):
-            return no(f"skip: forward deploys frozen by #{c['freezes'][0]}; ship the fix as a `hotfix` PR")
+            return no(f"skip: forward deploys frozen by #{c['freezes'][0]}; ship the fix as a PR Blake labels `hotfix`")
         if c.get("hotfix_trusted") is None:
             return no(f"refused: frozen by #{c['freezes'][0]} and the guard cannot tell who applied `hotfix` to "
                       f"#{c.get('pr')}; nothing ships")
-        if c["hotfix_trusted"] is not True:
-            return no(f"skip: forward deploys frozen by #{c['freezes'][0]}; the `hotfix` label on #{c.get('pr')} was "
-                      "not applied by Blake, so it does not lift the freeze")
+        if c["hotfix_trusted"] is not True:  # refused, not skip: someone else tried to lift a freeze, so say so loudly
+            return no(f"refused: frozen by #{c['freezes'][0]}, and the `hotfix` label on #{c.get('pr')} was not applied "
+                      "by Blake, so it does not lift the freeze; Blake removes and re-adds it if he means it")
     held = checks_problem(c) if live else ""
     lb = c.get("live_build")
     if c.get("current_build") is None:  # no CF build params (eos-deploy): plain auto-rollback target
@@ -196,15 +198,16 @@ def checks_problem(c):
     live, s7 = c.get("live_sha") or "", c["sha"][:7]
     prot = c.get("protected")
     if prot is None:
-        return (f"refused: cannot tell whether {live[:7]}..{s7} changes what defines the checks "
-                "(the range was too large or unreadable); nothing ships")
+        return (f"refused: cannot tell whether {live[:7]}..{s7} changes what defines the checks (over 250 commits, a "
+                "commit over 3000 files, or a read that failed); nothing ships until it reads, or Blake checks the range "
+                "and moves live past it by hand (bin/rollback <repo> <sha>)")
     bad = [p for p in prot if p.get("approved") is not True]
     if not bad:
         return ""
-    who = ", ".join(f"#{p['pr']}" if p.get("pr") else f"commit {(p.get('sha') or '?')[:7]} (no PR)" for p in bad)
+    culprits = ", ".join(f"#{p['pr']}" if p.get("pr") else f"commit {(p.get('sha') or '?')[:7]} (no PR)" for p in bad)
     paths = sorted({x for p in bad for x in p.get("paths", [])})[:3]
-    return (f"refused: {live[:7]}..{s7} changes what defines the checks ({', '.join(paths)}) in {who}; ships once "
-            f"Blake labels each PR `{APPROVE_LABEL}` after it merged")
+    return (f"refused: {live[:7]}..{s7} changes what defines the checks ({', '.join(paths)}) in {culprits}; ships "
+            f"once Blake labels each PR `{APPROVE_LABEL}` after it merged")
 
 
 def touches_protected(files):
@@ -435,38 +438,46 @@ def protected_changes(repo, cmp):
     """Rule 8's input, from the live...sha compare body: [] when the range changes no protected path; else one entry
     per PR (or per commit with no merged PR into main) whose commit changed one, with whether Blake approved it
     after merge; None when unknown (a truncated list, an unreadable read)."""
-    hit = touches_protected(changed_files(cmp))
-    if hit is None:  # a truncated file list: unknown, never "untouched"
-        return None
-    if not hit:
+    hit = touches_protected(changed_files(cmp))  # None: the compare's 300-file list is truncated
+    if hit is False:
         return []
     commits = cmp.get("commits") or []
     if cmp.get("total_commits", len(commits)) > len(commits):
         return None
     out = {}
-    for cm in commits:
+    for cm in commits:  # judged commit by commit: who made each protected change, and did Blake approve it
         sha = cm["sha"]
-        cfiles = gh_json(f"repos/{repo}/commits/{sha}").get("files") or []
-        if len(cfiles) >= COMPARE_FILE_CAP:
+        files = commit_files(repo, sha)
+        if files is None:
             return None
-        hit = sorted({n for f in cfiles for n in (f.get("filename"), f.get("previous_filename"))
-                      if n and touches_protected([n])})
-        if not hit:
+        paths = sorted({n for n in files if touches_protected([n])})
+        if not paths:
             continue
         prs = [p for p in gh_json(f"repos/{repo}/commits/{sha}/pulls")
                if p.get("merged_at") and (p.get("base") or {}).get("ref") == "main"]
         if not prs:
-            out[sha] = {"pr": None, "sha": sha, "paths": hit, "approved": False}
+            out[sha] = {"pr": None, "sha": sha, "paths": paths, "approved": False}
             continue
         pr = prs[0]
         if pr["number"] in out:
-            out[pr["number"]]["paths"] = sorted(set(out[pr["number"]]["paths"]) | set(hit))
+            out[pr["number"]]["paths"] = sorted(set(out[pr["number"]]["paths"]) | set(paths))
             continue
         ok = label_by(read_or_none(issue_events, repo, pr["number"]), APPROVE_LABEL, LABELERS, pr["merged_at"])
-        out[pr["number"]] = {"pr": pr["number"], "paths": hit, "approved": ok is True}
-    if not out:  # the range changes a protected path but no commit in it owns up: unknown, never "untouched"
+        out[pr["number"]] = {"pr": pr["number"], "paths": paths, "approved": ok is True}
+    if not out and hit:  # the range diff changes a protected path but no commit owns up: unknown, never "untouched"
         return None
     return list(out.values())
+
+
+def commit_files(repo, sha):
+    """Every path one commit changes (a rename lists both names), read 100 a page; None past COMMIT_FILE_PAGES."""
+    out = []
+    for page in range(1, COMMIT_FILE_PAGES + 1):
+        got = gh_json(f"repos/{repo}/commits/{sha}?per_page=100&page={page}").get("files") or []
+        out += got
+        if len(got) < 100:
+            return [n for f in out for n in (f.get("filename"), f.get("previous_filename")) if n]
+    return None
 
 
 def now():
@@ -498,8 +509,14 @@ def gather(repo, sha, reason, env, force, has_alias, current_build=None, build_p
     if freezes and pr and HOTFIX_LABEL in labels and reason == "deploy":
         hotfix_trusted = label_by(read_or_none(issue_events, repo, pr), HOTFIX_LABEL, LABELERS)
     # One compare read serves the range filter and rule 8; a deploy that isn't newer than live needs neither.
-    cmp = read_or_none(gh_json, f"repos/{repo}/compare/{live}...{full}") if reason == "deploy" and newer else None
-    protected = (read_or_none(protected_changes, repo, cmp) if cmp is not None else None) if reason == "deploy" and newer else []
+    ranged = reason == "deploy" and newer
+    cmp = read_or_none(gh_json, f"repos/{repo}/compare/{live}...{full}") if ranged else None
+    if not ranged:
+        protected = []  # rule 8 applies only to a forward deploy past a live record
+    elif cmp is None:
+        protected = None  # the compare failed: unknown, so rule 8 refuses
+    else:
+        protected = read_or_none(protected_changes, repo, cmp)
     skippable = (bool(build_paths) and reason == "deploy" and newer and cmp is not None
                  and not touches_build(changed_files(cmp), build_paths))
     prod_client = client and env != "drill"
