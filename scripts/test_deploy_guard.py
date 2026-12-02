@@ -159,7 +159,7 @@ class RecordedBuild(unittest.TestCase):
     def test_gather_looks_up_the_live_shas_params(self):
         fakes = {
             "gh": lambda *a, **k: "f" * 40, "now": lambda: "2026-10-01T00:00:00Z",
-            "ledger": lambda *a: [self.dep(A, "success", {"build": BUILD_A})],
+            "ledger": lambda *a, **k: [self.dep(A, "success", {"build": BUILD_A})],
             "pr_of": lambda *a: (None, []), "ancestor_or_equal": lambda *a: True,
             "ci_state": lambda *a: "success", "open_freezes": lambda *a: [],
             "gh_json": lambda p: {"status": "ahead", "files": [], "commits": []},
@@ -227,7 +227,7 @@ class RecordedBuild(unittest.TestCase):
                     {"id": 4, "sha": C, "created_at": "t", "payload": json.dumps({"build": BUILD_A}),
                      "creator": {"login": "github-actions[bot]", "type": "Bot"}}]
         with mock.patch.object(deploy_guard, "gh_json", fake):
-            deps = deploy_guard.ledger("o/r", "production")
+            deps = deploy_guard.ledger("o/r", "production", writers=deploy_guard.CF_WRITERS)
         self.assertEqual([d["payload"] for d in deps[:3]], [{}, {}, {}])
         self.assertEqual(deps[0]["creator"], self.BOT)
         self.assertEqual(recorded_build(deps, C), BUILD_A)
@@ -236,7 +236,7 @@ class RecordedBuild(unittest.TestCase):
     def test_ledger_can_query_one_sha(self):
         seen = []
         with mock.patch.object(deploy_guard, "gh_json", lambda p: seen.append(p) or []):
-            deploy_guard.ledger("o/r", "production", 20, A)
+            deploy_guard.ledger("o/r", "production", 20, A, writers=deploy_guard.CF_WRITERS)
         self.assertIn(f"sha={A}", seen[0])
 
     def test_a_different_kind_or_project_disarms_the_rollback(self):
@@ -328,7 +328,7 @@ class RecordedBuild(unittest.TestCase):
         self.assertRefusesNoRecord(decide(ctx(reason="rollback", sha=A, live_sha=A, target_build=tb, current_build=BUILD_B)))
 
     def _gather(self, deps):
-        fakes = {"gh": lambda *a, **k: A, "now": lambda: "t", "ledger": lambda *a: deps, "pr_of": lambda *a: (None, []),
+        fakes = {"gh": lambda *a, **k: A, "now": lambda: "t", "ledger": lambda *a, **k: deps, "pr_of": lambda *a: (None, []),
                  "ancestor_or_equal": lambda *a: True, "ci_state": lambda *a: "success", "open_freezes": lambda *a: []}
         with contextlib.ExitStack() as st:
             for k, v in fakes.items():
@@ -388,7 +388,7 @@ class RecordedBuild(unittest.TestCase):
     def test_gather_looks_up_the_rollback_targets_own_records(self):
         calls = []
 
-        def fake_ledger(repo, env, n=20, sha=""):
+        def fake_ledger(repo, env, n=20, sha="", writers=()):
             calls.append(sha)
             return [self.dep(A, "success", {"build": BUILD_A})] if sha in ("", A) else []
         fakes = {"gh": lambda *a, **k: A, "now": lambda: "t", "ledger": fake_ledger, "pr_of": lambda *a: (None, []),
@@ -450,7 +450,7 @@ class Gather(unittest.TestCase):
         fakes = {
             "gh": lambda *a, **k: order.append("gh") or "f" * 40,
             "now": lambda: order.append("now") or "2026-10-01T00:00:00Z",
-            "ledger": lambda *a: order.append("ledger") or [],
+            "ledger": lambda *a, **k: order.append("ledger") or [],
             "pr_of": lambda *a: order.append("pr_of") or (None, []),
             "ancestor_or_equal": lambda *a: order.append("ancestor") or True,
             "ci_state": lambda *a: order.append("ci") or "success",
@@ -606,7 +606,7 @@ def gather_with(deps, sha=B, reason="deploy", env="production", current_build=BU
     positional args after current_build (build_paths, client, ping_configured)."""
     calls = []
 
-    def fake_ledger(repo, e, n=20, s=""):
+    def fake_ledger(repo, e, n=20, s="", writers=()):
         calls.append(("ledger", e, s))
         if e == "drill":
             return list(drill)
@@ -667,7 +667,7 @@ class TrustedLedger(unittest.TestCase):
         deps = [rec(C, "success", {}, MALLORY), rec(B, "success", {"build": BUILD_B}), rec(A, "success", {"build": BUILD_A}),
                 rec(C, "success", {}, blake), rec(B, "success", {}, blake)]
         for argv, want in ((["live"], C), (["live", "--trusted"], B), (["previous"], B), (["previous", "--trusted"], A)):
-            with self.subTest(argv=argv), mock.patch.object(deploy_guard, "ledger", lambda *a: deps), \
+            with self.subTest(argv=argv), mock.patch.object(deploy_guard, "ledger", lambda *a, **k: deps), \
                     contextlib.redirect_stdout(io.StringIO()) as out:
                 deploy_guard.main([argv[0], "--repo", "o/r", "--env", "production", *argv[1:]])
             self.assertEqual(out.getvalue().strip(), want)

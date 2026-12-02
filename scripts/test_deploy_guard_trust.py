@@ -155,9 +155,39 @@ class ForgedLedgerRow(unittest.TestCase):
             return [{"id": 1, "sha": A, "created_at": "t", "payload": {}, "creator": BLAKE},
                     {"id": 2, "sha": B, "created_at": "t", "payload": {}, "creator": BLAKE}]
         with mock.patch.object(deploy_guard, "gh_json", fake):
-            deps = deploy_guard.ledger("o/r", "staging")
+            deps = deploy_guard.ledger("o/r", "staging", writers=deploy_guard.EOS_WRITERS)
         self.assertEqual([(d["state"], d["status_creator"]) for d in deps], [("success", ACTIONS), ("pending", None)])
         self.assertEqual(pick_live(deps), "")
+
+    def _ledger(self, statuses):
+        """ledger() over one Blake-created row whose statuses (newest first) are `statuses`."""
+        def fake(path):
+            if "/statuses" in path:
+                return statuses
+            return [{"id": 1, "sha": A, "created_at": "t", "payload": {}, "creator": BLAKE}]
+        with mock.patch.object(deploy_guard, "gh_json", fake):
+            return deploy_guard.ledger("o/r", "staging", writers=deploy_guard.EOS_WRITERS)[0]
+
+    def test_a_foreign_status_on_top_is_ignored_not_obeyed(self):
+        # A branch workflow posts `inactive` (or `success`) over Blake's own status: Blake's status still decides.
+        row = self._ledger([{"state": "inactive", "creator": ACTIONS}, {"state": "success", "creator": BLAKE}])
+        self.assertEqual((row["state"], row["status_creator"]), ("success", BLAKE))
+        row = self._ledger([{"state": "success", "creator": AGENT}, {"state": "failure", "creator": BLAKE}])
+        self.assertEqual(row["state"], "failure")
+
+    def test_a_page_full_of_foreign_statuses_makes_the_row_foreign(self):
+        # 100 forged statuses push Blake's off the page: the row can't be read, so it must not count, and it is foreign.
+        row = self._ledger([{"state": "inactive", "creator": ACTIONS}] * 100)
+        self.assertFalse(deploy_guard.trusted(row, deploy_guard.EOS_WRITERS))
+
+    def test_ledger_needs_a_writer_list(self):
+        with self.assertRaises(TypeError):
+            deploy_guard.ledger("o/r", "staging")
+
+    def test_hiding_blakes_rollback_row_cannot_unmark_what_he_rolled_away_from(self):
+        # C live; A2 = Blake's rollback off B; then B; then A. A forged status on A2 must not make B the default target.
+        a2 = rec(A, payload={"rolled_back_from": B}, status_by=ACTIONS)
+        self.assertEqual(pick_previous([rec(C), a2, rec(B), rec(A)]), A)
 
     def test_a_forged_rolled_back_from_cannot_steer_the_default_rollback(self):
         # A foreign row claiming B was rolled back from must not push bin/rollback's default target past B.
@@ -166,7 +196,7 @@ class ForgedLedgerRow(unittest.TestCase):
 
     def test_live_cli_without_trusted_ignores_forged_rows(self):
         deps = [rec(C, creator=ACTIONS), rec(A)]
-        with mock.patch.object(deploy_guard, "ledger", lambda *a: deps), contextlib.redirect_stdout(io.StringIO()) as out:
+        with mock.patch.object(deploy_guard, "ledger", lambda *a, **k: deps), contextlib.redirect_stdout(io.StringIO()) as out:
             deploy_guard.main(["live", "--repo", "o/r", "--env", "staging"])
         self.assertEqual(out.getvalue().strip(), A)
 
@@ -177,7 +207,8 @@ class AgentMadeGreen(unittest.TestCase):
 
     def test_protected_paths(self):
         for p in (".github/workflows/ci.yml", ".github/CODEOWNERS", ".github/actions/x/action.yml", "Makefile",
-                  "CODEOWNERS", "docs/CODEOWNERS", "scripts/ci_feed_postgres.sh", "mk/check.mk"):
+                  "CODEOWNERS", "docs/CODEOWNERS", "scripts/ci_feed_postgres.sh", "mk/check.mk", "GNUmakefile",
+                  "makefile"):
             with self.subTest(p=p):
                 self.assertTrue(touches_protected([p]))
         self.assertFalse(touches_protected(["src/app.py", "docs/github.md", "scripts/deploy.sh"]))

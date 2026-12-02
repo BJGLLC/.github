@@ -80,7 +80,7 @@ def body(state, surface, repo, attempted, live_before="", run_url="", freeze=Non
         run = f" · [run]({run_url})"
     else:
         run = f" · log: `{run_url}`" if run_url else ""
-    fz = f"\nForward deploys frozen until a `hotfix` PR merges: {repo}#{freeze}." if freeze else ""
+    fz = f"\nForward deploys frozen until a PR Blake labels `hotfix` deploys green: {repo}#{freeze}." if freeze else ""
     if state == "deployed":
         rb = rollback_hint or (f"`bin/rollback {name} {b}`" if b else "no earlier green deploy on record")
         was = f" (was `{b}`)" if b else ""
