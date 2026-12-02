@@ -5,6 +5,7 @@
 # Every test runs the guard's own logic over fake API data; nothing here reaches GitHub.
 import contextlib
 import io
+import re
 import subprocess
 import unittest
 from unittest import mock
@@ -159,12 +160,16 @@ class ForgedLedgerRow(unittest.TestCase):
         self.assertEqual([(d["state"], d["status_creator"]) for d in deps], [("success", ACTIONS), ("pending", None)])
         self.assertEqual(pick_live(deps), "")
 
-    def _ledger(self, statuses):
-        """ledger() over one Blake-created row whose statuses (newest first) are `statuses`."""
+    def _ledger(self, statuses, creator=BLAKE):
+        """ledger() over one row whose statuses are `statuses` (ids give their order), served 100 a page."""
+        statuses = [{"id": 1000 - i, **st} for i, st in enumerate(statuses)]
+
         def fake(path):
             if "/statuses" in path:
-                return statuses
-            return [{"id": 1, "sha": A, "created_at": "t", "payload": {}, "creator": BLAKE}]
+                m = re.search(r"[?&]page=(\d+)", path)
+                page = int(m.group(1)) if m else 1
+                return statuses[(page - 1) * 100:page * 100]
+            return [{"id": 1, "sha": A, "created_at": "t", "payload": {}, "creator": creator}]
         with mock.patch.object(deploy_guard, "gh_json", fake):
             return deploy_guard.ledger("o/r", "staging", writers=deploy_guard.EOS_WRITERS)[0]
 
@@ -175,10 +180,30 @@ class ForgedLedgerRow(unittest.TestCase):
         row = self._ledger([{"state": "success", "creator": AGENT}, {"state": "failure", "creator": BLAKE}])
         self.assertEqual(row["state"], "failure")
 
-    def test_a_page_full_of_foreign_statuses_makes_the_row_foreign(self):
-        # 100 forged statuses push Blake's off the page: the row can't be read, so it must not count, and it is foreign.
-        row = self._ledger([{"state": "inactive", "creator": ACTIONS}] * 100)
+    def test_a_flood_of_forged_statuses_does_not_hide_blakes_status(self):
+        # 150 forged statuses push Blake's onto page 2: it is read there, and it still decides.
+        row = self._ledger([{"state": "inactive", "creator": ACTIONS}] * 150 + [{"state": "success", "creator": BLAKE}])
+        self.assertEqual((row["state"], row["status_creator"]), ("success", BLAKE))
+
+    def test_a_flood_too_deep_to_read_on_blakes_row_refuses(self):
+        # Past the page cap the guard can't see Blake's status: it stops (the deploy refuses), never skips the row.
+        with self.assertRaises(ValueError):
+            self._ledger([{"state": "inactive", "creator": ACTIONS}] * 1000 + [{"state": "success", "creator": BLAKE}])
+
+    def test_a_flood_on_someone_elses_row_just_leaves_it_foreign(self):
+        # Not Blake's row: it can't count anyway, so a flood on it must not block deploys.
+        row = self._ledger([{"state": "success", "creator": ACTIONS}] * 1000, creator=ACTIONS)
         self.assertFalse(deploy_guard.trusted(row, deploy_guard.EOS_WRITERS))
+
+    def test_status_order_comes_from_ids_not_the_reply(self):
+        # GitHub doesn't document the order: the newest writer status is the highest id.
+        def fake(path):
+            if "/statuses" in path:
+                return [{"id": 5, "state": "failure", "creator": BLAKE}, {"id": 9, "state": "success", "creator": BLAKE}]
+            return [{"id": 1, "sha": A, "created_at": "t", "payload": {}, "creator": BLAKE}]
+        with mock.patch.object(deploy_guard, "gh_json", fake):
+            row = deploy_guard.ledger("o/r", "staging", writers=deploy_guard.EOS_WRITERS)[0]
+        self.assertEqual(row["state"], "success")
 
     def test_ledger_needs_a_writer_list(self):
         with self.assertRaises(TypeError):

@@ -26,13 +26,14 @@ decide() is pure and unit-tested. Rules, in order:
      green by editing ci; it cannot apply Blake's label. A compare whose 300-file list is truncated is judged
      commit by commit; a range it still can't read (over 250 commits, a commit over 3000 files, a failed read)
      refuses, protected paths or not. A skip (rule 6) is still a skip: nothing ships, so nothing needs approving.
-Who writes the ledger (SSSF-93 item 1): a row counts (live, previous, "once deployed") only when its creator is
-on the writer list for its pipeline, and its state is the newest status a writer posted: a branch workflow can
-post `inactive` or `success` on anyone's row, and ledger() ignores those (a row it can't read past them is foreign): CF_WRITERS (the pipeline's github-actions[bot]) with --current-build or
---trusted, else EOS_WRITERS (Blake's login, which the eos timers and the Hostinger deploy unit run as). A row
-from anyone else, bjg-agent[bot] or a branch workflow's github-actions[bot] on eos/Hostinger included, is
-ignored, and if such rows leave no counted live row in the window a deploy refuses rather than ship as a first.
-On eos/Hostinger any rows with no live success refuse too: those ledgers are never legitimately empty of one.
+Who writes the ledger (SSSF-93 item 1): a row counts (live, previous, "once deployed") only when its creator is on
+the writer list for its pipeline, and its state is the newest status a writer posted. A branch workflow can post
+`inactive` or `success` on anyone's row; ledger() ignores those. Writer lists: CF_WRITERS (the pipeline's
+github-actions[bot]) with --current-build or --trusted, else EOS_WRITERS (Blake's login, which the eos timers and
+the Hostinger deploy unit run as). A row from anyone else, bjg-agent[bot] or a branch workflow's github-actions[bot]
+on eos/Hostinger included, is ignored, and if such rows leave no counted live row in the window a deploy refuses
+rather than ship as a first. On eos/Hostinger any rows with no live success refuse too: those ledgers are never
+legitimately empty of one.
 The ledger is GitHub Deployments. A deploy's auto-rollback target is whatever was live. In the CF pipeline
 (--current-build) "live" is the newest record it can roll back to (a trusted success with build params),
 so a record nobody can roll back to never disarms the auto-rollback while a rollable one exists.
@@ -74,6 +75,7 @@ LABELERS = (BLAKE,)  # who may lift a freeze (`hotfix`) or approve a checks chan
 PROTECTED_PATHS = (".github/*", "CODEOWNERS", "docs/CODEOWNERS", "Makefile", "GNUmakefile", "makefile", "*.mk",
                    "scripts/ci*", "scripts/make-check*")
 EVENT_PAGES = 10  # issue events read per PR (100 a page); more than that is unknown, so it refuses
+STATUS_PAGES = 10  # one deployment's statuses, 100 a page; a writer's row past that can't be read, so the guard stops
 COMMIT_FILE_PAGES = 30  # one commit's files, 100 a page: the 3000 GitHub lists; more is unknown, so it refuses
 # setup-node version specs (20, 20.x, 20.11.1, lts/*, lts/iron, >=20, ^20, ~20.1, node, latest). Only ever fed
 # to `with: node-version`, never a run: block, so the charset just has to be inert.
@@ -87,7 +89,8 @@ FREEZE_BODY_NOT_ROLLED_BACK = (
     "`{frm}` failed the smoke check on {env} and was NOT rolled back: {run}. It is still live: "
     "{why}\n\n"
     "Forward deploys are held: the deploy guard skips every SHA whose PR is not labelled `hotfix` until one deploys "
-    "green. Revert with `bin/rollback {name} --revert` or ship the fix as a PR Blake labels `hotfix`; its deploy closes this issue.")
+    "green. Revert with `bin/rollback {name} --revert` or ship the fix as a PR Blake labels `hotfix`; its deploy "
+    "closes this issue.")
 FREEZE_BODY_UNVERIFIED = (
     "A ship of `{frm}` to {env} did not verify and no verified rollback followed ({run}), so what is live is UNKNOWN; "
     "before this run it was `{to}`. Check the live version first, then `bin/rollback {name} <sha>` to a known-good "
@@ -98,7 +101,8 @@ FREEZE_BODY_MANUAL = (
     "`bin/rollback` is rolling {env} back from `{frm}` to `{to}` ({run}). It comments here if the rollback does not "
     "verify.\n\n"
     "Forward deploys are held: the deploy guard skips every SHA whose PR is not labelled `hotfix` until one deploys "
-    "green. Ship the fix, or the revert that `bin/rollback {name} --revert` opens, as a PR Blake labels `hotfix`; its deploy "
+    "green. Ship the fix, or the revert that `bin/rollback {name} --revert` opens, as a PR Blake labels `hotfix`; its "
+    "deploy "
     "closes this issue. Review v4 spec §8.")
 FREEZE_STATES = ("", "auto-rolled-back", "rollback-failed", "smoke-failed-no-target", "manual")
 COMPARE_FILE_CAP = 300  # the compare API lists at most 300 files; a full page may be truncated
@@ -142,7 +146,8 @@ def decide(c):
         return no(f"skip: ci is {c['ci']} on {s7}")
     if not live and c.get("foreign_rows"):
         return no(f"refused: no trusted live record for {c['env']}, but the newest ledger rows include "
-                  f"{c['foreign_rows']} written by someone the guard doesn't trust; check the ledger before anything ships")
+                  f"{c['foreign_rows']} written by someone the guard doesn't trust; check the ledger before anything "
+                  "ships")
     if not live and c.get("current_build") is None and c.get("ledger_rows"):
         return no(f"refused: no trusted live record for {c['env']} among its {c['ledger_rows']} newest ledger rows; "
                   "check the ledger before anything ships")
@@ -157,8 +162,9 @@ def decide(c):
             return no(f"refused: frozen by #{c['freezes'][0]} and the guard cannot tell who applied `hotfix` to "
                       f"#{c.get('pr')}; nothing ships")
         if c["hotfix_trusted"] is not True:  # refused, not skip: someone else tried to lift a freeze, so say so loudly
-            return no(f"refused: frozen by #{c['freezes'][0]}, and the `hotfix` label on #{c.get('pr')} was not applied "
-                      "by Blake, so it does not lift the freeze; Blake removes and re-adds it if he means it (CF: then re-run the deploy)")
+            return no(f"refused: frozen by #{c['freezes'][0]}, and the `hotfix` label on #{c.get('pr')} was not "
+                      "applied by Blake, so it does not lift the freeze; Blake removes and re-adds it if he means it "
+                      "(CF: then re-run the deploy)")
     held = checks_problem(c) if live else ""
     lb = c.get("live_build")
     if c.get("current_build") is None:  # no CF build params (eos-deploy): plain auto-rollback target
@@ -260,9 +266,10 @@ def pick_previous(deps, trusted_only=False):
     so `bin/rollback <repo>` never picks a SHA the CF guard would refuse."""
     live = pick_live(deps, trusted_only)
     writers = CF_WRITERS if trusted_only else EOS_WRITERS
-    # The payload is the creator's alone, so its rolled_back_from counts whoever wrote the row's statuses; a row someone
-    # else created can't steer the target.
-    bad = {(d.get("payload") or {}).get("rolled_back_from") for d in deps if who(d.get("creator")) in writers} - {None, ""}
+    # The payload is the creator's alone, so a writer-created row's rolled_back_from counts whoever posted its
+    # statuses; a row someone else created can't steer the target.
+    bad = {(d.get("payload") or {}).get("rolled_back_from")
+           for d in deps if who(d.get("creator")) in writers} - {None, ""}
     for d in deps:
         if counted(d, trusted_only) and d["sha"] != live and d["sha"] not in bad:
             return d["sha"]
@@ -371,13 +378,15 @@ def gh_json(path):
 
 
 def ledger(repo, env, n=20, sha="", *, writers):
-    """The newest n deployments, newest first. A row's state is the newest status posted by `writers` (the pipeline's
-    own), so a status anyone else posts is ignored rather than obeyed. A row with statuses but none of the writers'
-    takes the newest one with its author, which makes it foreign; so does a full page with none of theirs."""
+    """The newest n deployments, newest first. A row's state is the newest status (highest id) posted by `writers`,
+    the pipeline's own, so a status anyone else posts is ignored rather than obeyed. A row with statuses but none of
+    the writers' takes the newest one with its author, which makes it foreign. Statuses are read in full: a row a
+    writer created whose statuses run past STATUS_PAGES raises (the caller fails, so nothing ships) rather than be
+    skipped, since skipping Blake's live row would make an older one live."""
     out = []
     q = f"environment={env}&per_page={n}" + (f"&sha={sha}" if sha else "")
     for d in gh_json(f"repos/{repo}/deployments?{q}"):
-        st = [s for s in gh_json(f"repos/{repo}/deployments/{d['id']}/statuses?per_page=100") if isinstance(s, dict)]
+        st = statuses(repo, d["id"])
         payload = d.get("payload") or {}
         if isinstance(payload, str):
             try:
@@ -387,19 +396,34 @@ def ledger(repo, env, n=20, sha="", *, writers):
         if not isinstance(payload, dict):
             payload = {}
         cr = d.get("creator") or {}
-        mine = [s for s in st if who(s.get("creator")) in writers]
-        if mine:
+        mine = [x for x in st or [] if who(x.get("creator")) in writers]
+        if st is None and who(cr) in writers:  # unknown first: never decide from a partial read of a writer's row
+            raise ValueError(f"deploy_guard: deployment {d['id']} ({d['sha'][:7]}) has over {STATUS_PAGES * 100} "
+                             "statuses; can't find its writer's newest, so nothing is decided")
+        if st is None:  # someone else's row, flooded: it can't count anyway
+            state, sc = "pending", ("", "")
+        elif mine:
             state, sc = mine[0].get("state", "pending"), who(mine[0].get("creator"))
         elif not st:
             state, sc = "pending", None
-        elif len(st) >= 100:  # a page of someone else's statuses may hide the writers': unknown, so foreign
-            state, sc = "pending", ("", "")
         else:
             state, sc = st[0].get("state", "pending"), who(st[0].get("creator"))
         out.append({"sha": d["sha"], "state": state, "created_at": d["created_at"], "payload": payload,
                     "creator": {"login": cr.get("login", ""), "type": cr.get("type", "")},
                     "status_creator": {"login": sc[0], "type": sc[1]} if sc is not None else None})
     return out
+
+
+def statuses(repo, dep_id):
+    """All of one deployment's statuses, newest (highest id) first; None past STATUS_PAGES pages."""
+    out = []
+    for page in range(1, STATUS_PAGES + 1):
+        got = gh_json(f"repos/{repo}/deployments/{dep_id}/statuses?per_page=100&page={page}")
+        got = [x for x in got if isinstance(x, dict)] if isinstance(got, list) else []
+        out += got
+        if len(got) < 100:
+            return sorted(out, key=lambda x: x.get("id") or 0, reverse=True)
+    return None
 
 
 def ci_state(repo, sha):
@@ -533,13 +557,15 @@ def gather(repo, sha, reason, env, force, has_alias, current_build=None, build_p
     skippable = (bool(build_paths) and reason == "deploy" and newer and cmp is not None
                  and not touches_build(changed_files(cmp), build_paths))
     prod_client = client and env != "drill"
-    drill_green = prod_client and any(d["state"] == "success" and trusted(d) for d in ledger(repo, "drill", writers=CF_WRITERS))
+    drill_green = prod_client and any(d["state"] == "success" and trusted(d)
+                                      for d in ledger(repo, "drill", writers=CF_WRITERS))
     return {"sha": full, "reason": reason, "env": env, "force_smoke_fail": force, "has_drill_alias": has_alias,
             "on_main": ancestor_or_equal(repo, full, tip), "ci": ci_state(repo, full), "live_sha": live, "live_build": recorded_build(deps, live) if live else None,
             "current_build": current_build, "target_build": target, "newer_than_live": newer, "skippable": skippable,
             "client": client, "drill_green": drill_green, "ping_configured": ping_configured,
             "ledger_success_shas": [d["sha"] for d in deps if d["state"] == "success" and trusted(d, writers)],
-            "foreign_rows": sum(1 for d in deps if not trusted(d, writers)), "ledger_rows": len(deps), "protected": protected,
+            "foreign_rows": sum(1 for d in deps if not trusted(d, writers)), "ledger_rows": len(deps),
+            "protected": protected,
             "hotfix_trusted": hotfix_trusted, "freezes": freezes, "pr": pr, "pr_labels": labels, "now": decided_at}
 
 
