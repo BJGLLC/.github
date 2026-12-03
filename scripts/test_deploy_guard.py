@@ -23,6 +23,7 @@ def ctx(**kw):
     c = {"sha": B, "reason": "deploy", "env": "production", "on_main": True, "ci": "success",
          "live_sha": A, "newer_than_live": True, "ledger_success_shas": [A], "freezes": [],
          "pr": 12, "pr_labels": [], "now": "2026-10-01T00:00:00Z", "has_drill_alias": True,
+         "foreign_rows": 0, "protected": [], "hotfix_trusted": None,
          "current_build": BUILD_B, "live_build": BUILD_A, "target_build": BUILD_A}
     c.update(kw)
     return c
@@ -56,7 +57,7 @@ class Decide(unittest.TestCase):
     def test_freeze_blocks_deploy_unless_hotfix(self):
         self.assertIn("#42", decide(ctx(freezes=[42]))["message"])
         self.assertFalse(decide(ctx(freezes=[42]))["go"])
-        self.assertTrue(decide(ctx(freezes=[42], pr_labels=["hotfix"]))["go"])
+        self.assertTrue(decide(ctx(freezes=[42], pr_labels=["hotfix"], hotfix_trusted=True))["go"])
 
     def test_first_deploy_has_no_rollback_target(self):
         d = decide(ctx(live_sha="", ledger_success_shas=[]))
@@ -87,8 +88,10 @@ class Decide(unittest.TestCase):
 
 
 class Ledger(unittest.TestCase):
-    def dep(self, sha, state, payload=None):
-        return {"sha": sha, "state": state, "created_at": "", "payload": payload or {}}
+    def dep(self, sha, state, payload=None):  # eos mode: Blake's login writes these rows (SSSF-93)
+        return {"sha": sha, "state": state, "created_at": "", "payload": payload or {},
+                "creator": {"login": "blakejgruber", "type": "User"},
+                "status_creator": {"login": "blakejgruber", "type": "User"}}
 
     def test_pick_live_ignores_failures(self):
         self.assertEqual(pick_live([self.dep(B, "failure"), self.dep(A, "success")]), A)
@@ -123,7 +126,8 @@ class RecordedBuild(unittest.TestCase):
     BOT = {"login": "github-actions[bot]", "type": "Bot"}
 
     def dep(self, sha, state, payload=None, creator=None):
-        return {"sha": sha, "state": state, "created_at": "", "payload": payload or {}, "creator": self.BOT if creator is None else creator}
+        who = self.BOT if creator is None else creator
+        return {"sha": sha, "state": state, "created_at": "", "payload": payload or {}, "creator": who, "status_creator": who}
 
     def test_deployment_request_carries_the_build_params(self):
         r = deployment_request(A, "production", "deploy", "https://run", build=BUILD_A)
@@ -155,14 +159,15 @@ class RecordedBuild(unittest.TestCase):
     def test_gather_looks_up_the_live_shas_params(self):
         fakes = {
             "gh": lambda *a, **k: "f" * 40, "now": lambda: "2026-10-01T00:00:00Z",
-            "ledger": lambda *a: [self.dep(A, "success", {"build": BUILD_A})],
+            "ledger": lambda *a, **k: [self.dep(A, "success", {"build": BUILD_A})],
             "pr_of": lambda *a: (None, []), "ancestor_or_equal": lambda *a: True,
             "ci_state": lambda *a: "success", "open_freezes": lambda *a: [],
+            "gh_json": lambda p: {"status": "ahead", "files": [], "commits": []},
         }
         with contextlib.ExitStack() as st:
             for k, v in fakes.items():
                 st.enter_context(mock.patch.object(deploy_guard, k, v))
-            c = deploy_guard.gather("o/r", "f" * 40, "deploy", "production", False, True)
+            c = deploy_guard.gather("o/r", "f" * 40, "deploy", "production", False, True, BUILD_A)
         self.assertEqual(c["live_sha"], A)
         self.assertEqual(c["live_build"], BUILD_A)
 
@@ -215,14 +220,14 @@ class RecordedBuild(unittest.TestCase):
     def test_ledger_reads_the_creator_and_tolerates_odd_payloads(self):
         def fake(path):
             if "/statuses" in path:
-                return [{"state": "success"}]
+                return [{"state": "success", "creator": {"login": "github-actions[bot]", "type": "Bot"}}]
             return [{"id": 1, "sha": A, "created_at": "t", "payload": "[1]", "creator": {"login": "github-actions[bot]", "type": "Bot"}},
                     {"id": 2, "sha": B, "created_at": "t", "payload": "not json", "creator": None},
                     {"id": 3, "sha": C, "created_at": "t", "payload": ["x"]},
                     {"id": 4, "sha": C, "created_at": "t", "payload": json.dumps({"build": BUILD_A}),
                      "creator": {"login": "github-actions[bot]", "type": "Bot"}}]
         with mock.patch.object(deploy_guard, "gh_json", fake):
-            deps = deploy_guard.ledger("o/r", "production")
+            deps = deploy_guard.ledger("o/r", "production", writers=deploy_guard.CF_WRITERS)
         self.assertEqual([d["payload"] for d in deps[:3]], [{}, {}, {}])
         self.assertEqual(deps[0]["creator"], self.BOT)
         self.assertEqual(recorded_build(deps, C), BUILD_A)
@@ -231,7 +236,7 @@ class RecordedBuild(unittest.TestCase):
     def test_ledger_can_query_one_sha(self):
         seen = []
         with mock.patch.object(deploy_guard, "gh_json", lambda p: seen.append(p) or []):
-            deploy_guard.ledger("o/r", "production", 20, A)
+            deploy_guard.ledger("o/r", "production", 20, A, writers=deploy_guard.CF_WRITERS)
         self.assertIn(f"sha={A}", seen[0])
 
     def test_a_different_kind_or_project_disarms_the_rollback(self):
@@ -323,7 +328,7 @@ class RecordedBuild(unittest.TestCase):
         self.assertRefusesNoRecord(decide(ctx(reason="rollback", sha=A, live_sha=A, target_build=tb, current_build=BUILD_B)))
 
     def _gather(self, deps):
-        fakes = {"gh": lambda *a, **k: A, "now": lambda: "t", "ledger": lambda *a: deps, "pr_of": lambda *a: (None, []),
+        fakes = {"gh": lambda *a, **k: A, "now": lambda: "t", "ledger": lambda *a, **k: deps, "pr_of": lambda *a: (None, []),
                  "ancestor_or_equal": lambda *a: True, "ci_state": lambda *a: "success", "open_freezes": lambda *a: []}
         with contextlib.ExitStack() as st:
             for k, v in fakes.items():
@@ -383,7 +388,7 @@ class RecordedBuild(unittest.TestCase):
     def test_gather_looks_up_the_rollback_targets_own_records(self):
         calls = []
 
-        def fake_ledger(repo, env, n=20, sha=""):
+        def fake_ledger(repo, env, n=20, sha="", writers=()):
             calls.append(sha)
             return [self.dep(A, "success", {"build": BUILD_A})] if sha in ("", A) else []
         fakes = {"gh": lambda *a, **k: A, "now": lambda: "t", "ledger": fake_ledger, "pr_of": lambda *a: (None, []),
@@ -445,7 +450,7 @@ class Gather(unittest.TestCase):
         fakes = {
             "gh": lambda *a, **k: order.append("gh") or "f" * 40,
             "now": lambda: order.append("now") or "2026-10-01T00:00:00Z",
-            "ledger": lambda *a: order.append("ledger") or [],
+            "ledger": lambda *a, **k: order.append("ledger") or [],
             "pr_of": lambda *a: order.append("pr_of") or (None, []),
             "ancestor_or_equal": lambda *a: order.append("ancestor") or True,
             "ci_state": lambda *a: order.append("ci") or "success",
@@ -593,7 +598,7 @@ MALLORY = {"login": "mallory", "type": "User"}
 
 
 def rec(sha, state, payload=None, creator=BOT):
-    return {"sha": sha, "state": state, "created_at": "", "payload": payload or {}, "creator": creator}
+    return {"sha": sha, "state": state, "created_at": "", "payload": payload or {}, "creator": creator, "status_creator": creator}
 
 
 def gather_with(deps, sha=B, reason="deploy", env="production", current_build=BUILD_B, files=None, drill=(), extra=()):
@@ -601,7 +606,7 @@ def gather_with(deps, sha=B, reason="deploy", env="production", current_build=BU
     positional args after current_build (build_paths, client, ping_configured)."""
     calls = []
 
-    def fake_ledger(repo, e, n=20, s=""):
+    def fake_ledger(repo, e, n=20, s="", writers=()):
         calls.append(("ledger", e, s))
         if e == "drill":
             return list(drill)
@@ -627,13 +632,13 @@ class TrustedLedger(unittest.TestCase):
 
     def test_trusted_live_skips_records_nobody_can_roll_back_to(self):
         deps = [rec(C, "success", {"build": BUILD_A}, MALLORY), rec(B, "success", {}), rec(A, "success", {"build": BUILD_A})]
-        self.assertEqual(pick_live(deps), C)  # eos mode: unchanged, the newest success
+        self.assertEqual(pick_live(deps), "")  # eos mode: none of these is Blake's row (SSSF-93)
         self.assertEqual(pick_live(deps, trusted_only=True), A)
 
     def test_trusted_previous_returns_only_rollable_shas(self):
         deps = [rec(A, "success", {"build": BUILD_A}), rec(C, "success", {"build": BUILD_A}, MALLORY),
                 rec(B, "success", {"build": BUILD_B})]
-        self.assertEqual(pick_previous(deps), C)
+        self.assertEqual(pick_previous(deps), "")  # eos mode: none of these is Blake's row (SSSF-93)
         self.assertEqual(pick_previous(deps, trusted_only=True), B)
         self.assertEqual(pick_previous([rec(A, "success", {"build": BUILD_A}), rec(C, "success", {})], trusted_only=True), "")
 
@@ -651,14 +656,18 @@ class TrustedLedger(unittest.TestCase):
         self.assertEqual((d["go"], d["prev_sha"], json.loads(d["prev_build"])), (True, A, BUILD_A))
         self.assertNotIn("DISARMED", d["message"])
 
-    def test_eos_mode_keeps_the_plain_ledger(self):
-        c, _ = gather_with([rec(C, "success", {}, MALLORY), rec(A, "success", {"build": BUILD_A})], current_build=None)
-        self.assertEqual(c["live_sha"], C)
+    def test_eos_mode_counts_only_blakes_rows(self):  # SSSF-93 item 1: it used to take the newest success
+        blake = {"login": "blakejgruber", "type": "User"}
+        c, _ = gather_with([rec(C, "success", {}, MALLORY), rec(B, "success", {}), rec(A, "success", {}, blake)],
+                           current_build=None)
+        self.assertEqual(c["live_sha"], A)
 
     def test_live_and_previous_cli_take_trusted(self):
-        deps = [rec(C, "success", {}, MALLORY), rec(B, "success", {"build": BUILD_B}), rec(A, "success", {"build": BUILD_A})]
+        blake = {"login": "blakejgruber", "type": "User"}
+        deps = [rec(C, "success", {}, MALLORY), rec(B, "success", {"build": BUILD_B}), rec(A, "success", {"build": BUILD_A}),
+                rec(C, "success", {}, blake), rec(B, "success", {}, blake)]
         for argv, want in ((["live"], C), (["live", "--trusted"], B), (["previous"], B), (["previous", "--trusted"], A)):
-            with self.subTest(argv=argv), mock.patch.object(deploy_guard, "ledger", lambda *a: deps), \
+            with self.subTest(argv=argv), mock.patch.object(deploy_guard, "ledger", lambda *a, **k: deps), \
                     contextlib.redirect_stdout(io.StringIO()) as out:
                 deploy_guard.main([argv[0], "--repo", "o/r", "--env", "production", *argv[1:]])
             self.assertEqual(out.getvalue().strip(), want)
@@ -687,7 +696,7 @@ class RangeFilter(unittest.TestCase):
         self.assertTrue(decide(ctx(skippable=True, current_build=None, live_build=None))["go"])
 
     def test_a_hotfix_during_a_freeze_ships_even_if_build_free(self):
-        self.assertTrue(decide(ctx(skippable=True, freezes=[42], pr_labels=["hotfix"]))["go"])
+        self.assertTrue(decide(ctx(skippable=True, freezes=[42], pr_labels=["hotfix"], hotfix_trusted=True))["go"])
 
     def test_gather_reads_the_range_from_the_compare_api(self):
         deps = [rec(A, "success", {"build": BUILD_A})]
@@ -710,13 +719,21 @@ class RangeFilter(unittest.TestCase):
                            files=[{"filename": f"docs/{i}.md"} for i in range(300)])
         self.assertFalse(c["skippable"])
 
-    def test_no_compare_call_without_paths_a_live_record_or_for_a_rollback(self):
+    def test_no_compare_call_without_a_live_record_or_for_a_rollback(self):
         live = [rec(A, "success", {"build": BUILD_A})]
-        for deps, kw in ((live, dict()), ([], dict(extra=(self.PATHS,))), (live, dict(extra=(self.PATHS,), reason="rollback", sha=A))):
+        for deps, kw in (([], dict(extra=(self.PATHS,))), (live, dict(extra=(self.PATHS,), reason="rollback", sha=A))):
             with self.subTest(deps=deps, kw=kw):
                 c, calls = gather_with(deps, **kw)
                 self.assertFalse(c["skippable"])
                 self.assertFalse([x for x in calls if x[0] == "gh_json"])
+
+    def test_a_deploy_reads_the_range_once_with_or_without_paths(self):
+        # Rule 8 (SSSF-93) reads live...sha on every deploy; the range filter reuses that read.
+        live = [rec(A, "success", {"build": BUILD_A})]
+        for kw in (dict(), dict(extra=(self.PATHS,))):
+            with self.subTest(kw=kw):
+                c, calls = gather_with(live, **kw)
+                self.assertEqual(len([x for x in calls if x[0] == "gh_json" and "/compare/" in x[1]]), 1)
 
     def test_decide_cli_passes_the_build_paths(self):
         seen = []
